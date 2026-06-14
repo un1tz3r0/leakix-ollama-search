@@ -1,0 +1,173 @@
+import json
+from collections import Counter
+from pathlib import Path
+
+import click
+from rich.console import Console
+from rich.table import Table
+
+
+def iter_records(path: Path):
+    with path.open() as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+
+def model_names(payload: object) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return []
+    names: list[str] = []
+    for m in models:
+        if isinstance(m, dict):
+            name = m.get("name") or m.get("model")
+            if isinstance(name, str) and name:
+                names.append(name)
+    return names
+
+
+def aggregate(path: Path) -> tuple[Counter, Counter, int, int, int]:
+    installed = Counter()
+    running = Counter()
+    hosts_total = 0
+    hosts_open = 0
+    hosts_with_running = 0
+
+    for rec in iter_records(path):
+        hosts_total += 1
+        inst = set(model_names(rec.get("list_result")))
+        run = set(model_names(rec.get("ps_result")))
+        if inst or run or isinstance(rec.get("list_result"), dict):
+            hosts_open += 1
+        if run:
+            hosts_with_running += 1
+        for name in inst:
+            installed[name] += 1
+        for name in run:
+            running[name] += 1
+
+    return installed, running, hosts_total, hosts_open, hosts_with_running
+
+
+def render_table(
+    title: str,
+    installed: Counter,
+    running: Counter,
+    limit: int | None,
+    sort_by: str,
+    fold_overflow: bool = False
+) -> Table:
+    all_names = set(installed) | set(running)
+    rows = [(n, installed.get(n, 0), running.get(n, 0)) for n in all_names]
+
+    key = {
+        "installed": lambda r: (-r[1], -r[2], r[0]),
+        "running": lambda r: (-r[2], -r[1], r[0]),
+        "name": lambda r: (r[0], -r[1], -r[2]),
+    }[sort_by]
+    rows.sort(key=key)
+    if limit is not None:
+        rows = rows[:limit]
+
+    table = Table(title=title, expand=True)
+    table.add_column("Model", overflow="fold" if fold_overflow else None)
+    table.add_column("Hosts installed", justify="right", style="cyan")
+    table.add_column("Hosts running", justify="right", style="magenta")
+    for name, ic, rc in rows:
+        table.add_row(name, str(ic), str(rc) if rc else "-")
+    return table
+
+
+def write_jsonl(path: Path, installed: Counter, running: Counter) -> None:
+    names = sorted(set(installed) | set(running))
+    with path.open("w") as f:
+        for n in names:
+            f.write(
+                json.dumps(
+                    {
+                        "model": n,
+                        "hosts_installed": installed.get(n, 0),
+                        "hosts_running": running.get(n, 0),
+                    }
+                )
+                + "\n"
+            )
+
+
+@click.command()
+@click.option(
+    "--input",
+    "-i",
+    "input_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=Path("connect-results.jsonl"),
+    show_default=True,
+    help="Scan results JSONL produced by scan.py.",
+)
+@click.option(
+    "--limit",
+    "-n",
+    type=int,
+    default=50,
+    show_default=True,
+    help="Show only the top N rows (0 for all).",
+)
+@click.option(
+    "--sort-by",
+    type=click.Choice(["installed", "running", "name"]),
+    default="installed",
+    show_default=True,
+    help="Sort the report by this column.",
+)
+@click.option(
+    "--export",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional path to write the full aggregated report as JSONL.",
+)
+def main(
+    input_file: Path,
+    limit: int,
+    sort_by: str,
+    export: Path | None,
+) -> None:
+    console = Console()
+    installed, running, hosts_total, hosts_open, hosts_with_running = aggregate(
+        input_file
+    )
+
+    console.print(f"[bold cyan]Input:[/]            {input_file}")
+    console.print(f"[bold cyan]Hosts scanned:[/]    {hosts_total}")
+    console.print(f"[bold cyan]Hosts responsive:[/] {hosts_open}")
+    console.print(f"[bold cyan]Hosts w/ running:[/] {hosts_with_running}")
+    console.print(f"[bold cyan]Unique models:[/]    {len(set(installed) | set(running))}")
+    console.print(
+        f"[bold cyan]Install events:[/]   {sum(installed.values())}  "
+        f"[bold cyan]Run events:[/] {sum(running.values())}"
+    )
+    console.print()
+
+    table = render_table(
+        title=f"Models by host count (sorted by {sort_by})",
+        installed=installed,
+        running=running,
+        limit=None if limit == 0 else limit,
+        sort_by=sort_by,
+    )
+    console.print(table)
+
+    if export is not None:
+        write_jsonl(export, installed, running)
+        console.print(f"\n[dim]Wrote full report to {export}[/]")
+
+
+if __name__ == "__main__":
+    main()
